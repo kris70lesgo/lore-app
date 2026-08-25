@@ -62,6 +62,9 @@ class ProtectionResult:
     risk_score: float = 0.0
     policy_result: str = "allowed"
     reason: str | None = None
+    provider: str = "local"
+    fingerprint: str | None = None
+    entity_counts: dict[str, int] | None = None
 
     @property
     def categories(self) -> list[str]:
@@ -78,6 +81,9 @@ class ProtectionResult:
             "risk_score": self.risk_score,
             "policy_result": self.policy_result,
             "reason": self.reason,
+            "provider": self.provider,
+            "fingerprint": self.fingerprint,
+            "entity_counts": self.entity_counts or {},
         }
 
 
@@ -104,6 +110,11 @@ class FallbackSensitiveDataEngine:
         ("EMAIL", re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.I), "tokenize"),
         ("PHONE", re.compile(r"\b(?:\+?\d[\d .-]{7,}\d)\b"), "tokenize"),
         ("IP_ADDRESS", re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b"), "tokenize"),
+        (
+            "ACCOUNT_ID",
+            re.compile(r"\b((?:ACCT|CUST|CUSTOMER|TENANT)-[A-Z0-9-]{4,})\b", re.I),
+            "tokenize",
+        ),
         (
             "ACCOUNT_ID",
             re.compile(r"\b(?:account|acct|customer|tenant)[ _-]?(?:id|number|no)?[:=# ]+([A-Z0-9-]{5,})\b", re.I),
@@ -182,7 +193,8 @@ class ProtegrityDiscoveryClient:
     """Client for the local Protegrity Data Discovery text-classification API."""
 
     def __init__(self, base_url: str | None = None, api_key: str | None = None, timeout_seconds: float = 2.0) -> None:
-        self.base_url = (base_url or os.environ.get("PROTEGRITY_DISCOVERY_URL") or "").rstrip("/")
+        configured_url = os.environ.get("PROTEGRITY_DISCOVERY_URL") if base_url is None else base_url
+        self.base_url = (configured_url or "").rstrip("/")
         self.api_key = api_key or os.environ.get("DEV_EDITION_API_KEY")
         self.timeout_seconds = timeout_seconds
 
@@ -285,7 +297,8 @@ class SemanticGuardrailClient:
     )
 
     def __init__(self, base_url: str | None = None, api_key: str | None = None, timeout_seconds: float = 2.0) -> None:
-        self.base_url = (base_url or os.environ.get("PROTEGRITY_GUARDRAIL_URL") or "").rstrip("/")
+        configured_url = os.environ.get("PROTEGRITY_GUARDRAIL_URL") if base_url is None else base_url
+        self.base_url = (configured_url or "").rstrip("/")
         self.api_key = api_key or os.environ.get("DEV_EDITION_API_KEY")
         self.timeout_seconds = timeout_seconds
 
@@ -301,14 +314,16 @@ class SemanticGuardrailClient:
         return True, 0.05, "Allowed by local guardrail policy."
 
     def _assess_remote(self, text: str, context: dict[str, Any] | None = None) -> tuple[bool, float, str]:
+        processor = str((context or {}).get("guardrail_processor") or "customer-support")
+        output = processor == "pii"
         body = json.dumps(
             {
                 "messages": [
                     {
-                        "from": "user",
-                        "to": "ai",
+                        "from": "ai" if output else "user",
+                        "to": "user" if output else "ai",
                         "content": text,
-                        "processors": ["customer-support"],
+                        "processors": [processor],
                     }
                 ]
             }
@@ -326,11 +341,90 @@ class SemanticGuardrailClient:
             processors = messages[0].get("processors", []) if messages and isinstance(messages[0], dict) else []
             explanation = processors[0].get("explanation") if processors and isinstance(processors[0], dict) else None
             reason = str(explanation or outcome or "Assessed by Protegrity Semantic Guardrails.")
+            # Developer Edition's semantic model is trained for customer-service
+            # conversations. Engineering prompts are commonly classified as
+            # off-topic, which is not itself a security violation. Explicitly
+            # allow that classification while still blocking malicious input and
+            # every rejected PII output.
+            if not output and outcome == "rejected" and reason.strip().lower() == "offtopic":
+                allowed = True
             return allowed, risk_score, reason
         allowed = bool(payload.get("allowed", payload.get("allow", not payload.get("blocked", False))))
         risk_score = float(payload.get("risk_score", payload.get("riskScore", 0.0)))
         reason = str(payload.get("reason", payload.get("message", "Assessed by remote guardrail.")))
         return allowed, risk_score, reason
+
+
+class ProtegrityPrivacyGatewayClient:
+    """Client for LORE's isolated, credential-bearing Privacy Gateway."""
+
+    def __init__(self, base_url: str | None = None, timeout_seconds: float = 30.0) -> None:
+        configured_url = os.environ.get("PROTEGRITY_PRIVACY_GATEWAY_URL") if base_url is None else base_url
+        self.base_url = (configured_url or "").rstrip("/")
+        self.timeout_seconds = timeout_seconds
+
+    @property
+    def configured(self) -> bool:
+        return bool(self.base_url)
+
+    def health(self) -> dict[str, Any]:
+        req = request.Request(f"{self.base_url}/health", method="GET")
+        with request.urlopen(req, timeout=self.timeout_seconds) as response:
+            return json.loads(response.read().decode("utf-8"))
+
+    def protect_text(self, text: str, trace_id: str, purpose: str) -> ProtectionResult:
+        gateway_trace_id = trace_id if 8 <= len(trace_id) <= 100 else hashlib.sha256(trace_id.encode()).hexdigest()[:32]
+        body = json.dumps({"text": text, "traceId": gateway_trace_id, "purpose": purpose}).encode("utf-8")
+        req = request.Request(
+            f"{self.base_url}/v1/protect",
+            data=body,
+            headers={"content-type": "application/json"},
+            method="POST",
+        )
+        with request.urlopen(req, timeout=self.timeout_seconds) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        findings = [
+            SensitiveFinding(
+                category=str(item["category"]),
+                start=int(item["start"]),
+                end=int(item["end"]),
+                confidence=float(item.get("confidence", 0.9)),
+                action=str(item.get("action", "tokenize")),
+            )
+            for item in payload.get("findings", [])
+            if isinstance(item, dict)
+        ]
+        return ProtectionResult(
+            text=str(payload["aiSafeText"]),
+            findings=findings,
+            tokenized_count=sum(finding.action == "tokenize" for finding in findings),
+            masked_count=sum(finding.action == "mask" for finding in findings),
+            policy_result="protected",
+            reason=f"Protected by {payload.get('provider', 'Protegrity')} Privacy Gateway.",
+            provider=str(payload.get("provider", "protegrity")),
+            fingerprint=str(payload.get("fingerprint") or ""),
+            entity_counts={str(key): int(value) for key, value in (payload.get("entityCounts") or {}).items()},
+        )
+
+    def assess(self, text: str, trace_id: str, purpose: str, output: bool = False) -> tuple[bool, float, str]:
+        gateway_trace_id = trace_id if 8 <= len(trace_id) <= 100 else hashlib.sha256(trace_id.encode()).hexdigest()[:32]
+        body = json.dumps(
+            {
+                "text": text,
+                "traceId": gateway_trace_id,
+                "purpose": purpose,
+                "direction": "output" if output else "input",
+            }
+        ).encode("utf-8")
+        req = request.Request(
+            f"{self.base_url}/v1/guardrail",
+            data=body,
+            headers={"content-type": "application/json"},
+            method="POST",
+        )
+        with request.urlopen(req, timeout=self.timeout_seconds) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        return bool(payload["allowed"]), float(payload.get("riskScore", 0.0)), str(payload.get("reason") or "Assessed by Protegrity.")
 
 
 class LoreProtectionGateway:
@@ -341,12 +435,20 @@ class LoreProtectionGateway:
         telemetry: TelemetryRecorder | None = None,
         discovery_client: ProtegrityDiscoveryClient | None = None,
         guardrail_client: SemanticGuardrailClient | None = None,
+        privacy_client: ProtegrityPrivacyGatewayClient | None = None,
         fallback_engine: FallbackSensitiveDataEngine | None = None,
+        fail_closed: bool | None = None,
     ) -> None:
         self.telemetry = telemetry or get_default_recorder()
         self.discovery_client = discovery_client or ProtegrityDiscoveryClient()
         self.guardrail_client = guardrail_client or SemanticGuardrailClient()
+        self.privacy_client = privacy_client or ProtegrityPrivacyGatewayClient()
         self.fallback_engine = fallback_engine or FallbackSensitiveDataEngine()
+        self.fail_closed = (
+            os.environ.get("PROTEGRITY_FAIL_CLOSED", "true").strip().lower() not in {"0", "false", "no"}
+            if fail_closed is None
+            else fail_closed
+        )
 
     def inspect(self, data: Any, context: dict[str, Any] | None = None) -> Any:
         return self.protect(data, context)
@@ -368,11 +470,52 @@ class LoreProtectionGateway:
         return self._protect_value(data, context or {}, output=True)
 
     def protect_text(self, text: str, context: dict[str, Any] | None = None, output: bool = False) -> ProtectionResult:
-        context = context or {}
+        context = {**(context or {}), "guardrail_processor": "pii" if output else "customer-support"}
         trace_id = self._trace_id(context)
         boundary = str(context.get("boundary", "unknown"))
-        if boundary in {"pre_llm", "demo_attack"} or output:
-            allowed, risk_score, reason = self.guardrail_client.assess(text, context)
+        if self.privacy_client.configured:
+            try:
+                result = self.privacy_client.protect_text(text, trace_id, boundary)
+            except (OSError, URLError, TimeoutError, ValueError, KeyError, json.JSONDecodeError) as exc:
+                self.telemetry.emit(
+                    EventType.PROTECTION_FAILED,
+                    trace_id,
+                    policy_result="blocked",
+                    metadata={"boundary": boundary, "error_type": type(exc).__name__},
+                )
+                raise ProtectionBlocked("Protegrity protection failed closed.") from exc
+        else:
+            if self.fail_closed:
+                self.telemetry.emit(
+                    EventType.PROTECTION_FAILED,
+                    trace_id,
+                    policy_result="blocked",
+                    metadata={"boundary": boundary, "stage": "protection", "error_type": "GatewayNotConfigured"},
+                )
+                raise ProtectionBlocked("Protegrity Privacy Gateway is required but not configured.")
+            findings = self._discover(text, context)
+            result = self.fallback_engine.protect(text, findings)
+        findings = result.findings
+        should_guardrail = output or (
+            boundary in {"pre_llm", "demo_attack"} and context.get("prompt_part") != "system"
+        )
+        if should_guardrail:
+            guardrail_text = text if output else result.text
+            try:
+                if self.privacy_client.configured:
+                    allowed, risk_score, reason = self.privacy_client.assess(guardrail_text, trace_id, boundary, output=output)
+                elif self.fail_closed:
+                    raise ProtectionBlocked("Protegrity Privacy Gateway is required but not configured.")
+                else:
+                    allowed, risk_score, reason = self.guardrail_client.assess(guardrail_text, context)
+            except (OSError, URLError, TimeoutError, ValueError, KeyError, json.JSONDecodeError) as exc:
+                self.telemetry.emit(
+                    EventType.PROTECTION_FAILED,
+                    trace_id,
+                    policy_result="blocked",
+                    metadata={"boundary": boundary, "stage": "semantic_guardrail", "error_type": type(exc).__name__},
+                )
+                raise ProtectionBlocked("Protegrity Semantic Guardrails failed closed.") from exc
             if not allowed:
                 event_type = EventType.OUTPUT_BLOCKED if output else EventType.PROMPT_BLOCKED
                 self.telemetry.emit(
@@ -380,12 +523,14 @@ class LoreProtectionGateway:
                     trace_id,
                     policy_result="blocked",
                     risk_score=risk_score,
-                    metadata={"boundary": boundary, "reason": reason, "input_chars": len(text)},
+                    metadata={
+                        "boundary": boundary,
+                        "message_role": context.get("prompt_part"),
+                        "reason": reason,
+                        "input_chars": len(text),
+                    },
                 )
                 raise ProtectionBlocked(reason)
-
-        findings = self._discover(text, context)
-        result = self.fallback_engine.protect(text, findings)
         if findings:
             categories = result.categories
             self.telemetry.emit(
@@ -418,12 +563,42 @@ class LoreProtectionGateway:
                     policy_result="applied",
                     metadata={"boundary": boundary, "masked_count": result.masked_count},
                 )
+        self.telemetry.emit(
+            EventType.PROTECTION_APPLIED,
+            trace_id,
+            data_categories=result.categories,
+            protection_action="pseudonymize",
+            policy_result="protected",
+            metadata={
+                "boundary": boundary,
+                "provider": result.provider,
+                "finding_count": len(findings),
+                "input_chars": len(text),
+                "output_chars": len(result.text),
+                "fingerprint_sha256": result.fingerprint or hashlib.sha256(text.encode()).hexdigest(),
+            },
+        )
         return result
 
     def assess_prompt(self, text: str, context: dict[str, Any] | None = None) -> ProtectionResult:
         context = {"boundary": "demo_attack", **(context or {})}
         trace_id = self._trace_id(context)
-        allowed, risk_score, reason = self.guardrail_client.assess(text, context)
+        protected = self.protect_text(text, {**context, "boundary": "attack_protection"})
+        try:
+            if self.privacy_client.configured:
+                allowed, risk_score, reason = self.privacy_client.assess(protected.text, trace_id, str(context["boundary"]))
+            elif self.fail_closed:
+                raise ProtectionBlocked("Protegrity Privacy Gateway is required but not configured.")
+            else:
+                allowed, risk_score, reason = self.guardrail_client.assess(text, context)
+        except (OSError, URLError, TimeoutError, ValueError, KeyError, json.JSONDecodeError) as exc:
+            self.telemetry.emit(
+                EventType.PROTECTION_FAILED,
+                trace_id,
+                policy_result="blocked",
+                metadata={"boundary": context["boundary"], "stage": "semantic_guardrail", "error_type": type(exc).__name__},
+            )
+            raise ProtectionBlocked("Protegrity Semantic Guardrails failed closed.") from exc
         if not allowed:
             self.telemetry.emit(
                 EventType.PROMPT_BLOCKED,
@@ -439,8 +614,9 @@ class LoreProtectionGateway:
                 risk_score=risk_score,
                 policy_result="blocked",
                 reason=reason,
+                provider="protegrity" if self.privacy_client.configured else "local",
+                fingerprint=hashlib.sha256(text.encode()).hexdigest(),
             )
-        protected = self.protect_text(text, context)
         return ProtectionResult(
             text=protected.text,
             findings=protected.findings,
@@ -449,6 +625,9 @@ class LoreProtectionGateway:
             risk_score=risk_score,
             policy_result="allowed",
             reason=reason,
+            provider=protected.provider,
+            fingerprint=protected.fingerprint,
+            entity_counts=protected.entity_counts,
         )
 
     def _protect_value(self, data: Any, context: dict[str, Any], output: bool = False) -> Any:
@@ -472,10 +651,10 @@ class LoreProtectionGateway:
 
     def _discover(self, text: str, context: dict[str, Any]) -> list[SensitiveFinding]:
         trace_id = self._trace_id(context)
-        findings: list[SensitiveFinding] = []
+        remote_findings: list[SensitiveFinding] = []
         if self.discovery_client.configured:
             try:
-                findings = self.discovery_client.classify_text(text)
+                remote_findings = self.discovery_client.classify_text(text)
             except (OSError, URLError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
                 self.telemetry.emit(
                     EventType.PROTECTION_FAILED,
@@ -483,9 +662,21 @@ class LoreProtectionGateway:
                     policy_result="fallback",
                     metadata={"boundary": context.get("boundary"), "error_type": type(exc).__name__},
                 )
-        if not findings:
-            findings = self.fallback_engine.discover(text)
-        return findings
+        # Protegrity remains the primary classifier. Deterministic patterns close
+        # gaps for secrets and repository-specific identifiers that are outside
+        # the classifier's documented PII/PCI/PHI focus.
+        candidates = remote_findings + self.fallback_engine.discover(text)
+        selected: list[SensitiveFinding] = []
+        for finding in sorted(
+            candidates,
+            key=lambda item: (item.start, -(item.end - item.start), -item.confidence),
+        ):
+            if not (0 <= finding.start < finding.end <= len(text)):
+                continue
+            if any(finding.start < existing.end and finding.end > existing.start for existing in selected):
+                continue
+            selected.append(finding)
+        return sorted(selected, key=lambda item: item.start)
 
     def _trace_id(self, context: dict[str, Any] | None = None) -> str:
         return str((context or {}).get("trace_id") or new_trace_id())
